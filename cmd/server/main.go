@@ -1,15 +1,18 @@
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/adpego/godoip/internal/config"
 	"github.com/adpego/godoip/internal/doip"
 	"github.com/adpego/godoip/internal/transport"
+	"github.com/adpego/godoip/internal/uds"
 	"github.com/adpego/godoip/internal/uds/services"
 )
 
@@ -37,7 +40,7 @@ func main() {
 	}
 	applyServerDefaults(&cfg.Server)
 
-	ecu, err := services.New(cfg.ECU)
+	ecus, err := buildECUs(cfg)
 	if err != nil {
 		log.Fatalf("invalid ECU config: %v", err)
 	}
@@ -53,7 +56,7 @@ func main() {
 		errCh <- transport.NewUDPServer(cfg.Server.UDPPort, entity, buildAnnouncementConfig(cfg)).Listen()
 	}()
 	go func() {
-		errCh <- transport.NewTCPServer(buildTCPConfig(cfg), entity, ecu).Listen()
+		errCh <- transport.NewTCPServer(buildTCPConfig(cfg), entity, ecus).Listen()
 	}()
 
 	if err := <-errCh; err != nil {
@@ -78,6 +81,36 @@ func applyServerDefaults(s *config.ServerConfig) {
 	}
 }
 
+// buildECUs creates the ECUs behind the DoIP entity, keyed by logical address.
+func buildECUs(cfg *config.Config) (map[uint16]*uds.ECU, error) {
+	list, err := cfg.ECUList()
+	if err != nil {
+		return nil, err
+	}
+	functional := uint16(functionalAddress(cfg.Server))
+	out := make(map[uint16]*uds.ECU, len(list))
+	for _, e := range list {
+		addr := uint16(e.LogicalAddress)
+		if addr == functional {
+			return nil, fmt.Errorf("%s: logical_address 0x%04X is the functional address", e.Name, addr)
+		}
+		ecu, err := services.New(e)
+		if err != nil {
+			return nil, fmt.Errorf("%s (0x%04X): %w", e.Name, addr, err)
+		}
+		out[addr] = ecu
+		log.Printf("ECU %q at logical address 0x%04X", e.Name, addr)
+	}
+	return out, nil
+}
+
+func functionalAddress(s config.ServerConfig) int {
+	if s.FunctionalAddress == 0 {
+		return defaultFunctionalAddress
+	}
+	return s.FunctionalAddress
+}
+
 func buildEntityConfig(cfg *config.Config) (transport.EntityConfig, error) {
 	s := cfg.Server
 	vin, err := announcedVIN(cfg)
@@ -95,7 +128,11 @@ func buildEntityConfig(cfg *config.Config) (transport.EntityConfig, error) {
 
 	nodeType := doip.NodeTypeNode
 	switch s.NodeType {
-	case "", "node":
+	case "":
+		if len(cfg.ECUs) > 1 { // several ECUs behind the entity
+			nodeType = doip.NodeTypeGateway
+		}
+	case "node":
 	case "gateway":
 		nodeType = doip.NodeTypeGateway
 	default:
@@ -149,13 +186,9 @@ func buildAnnouncementConfig(cfg *config.Config) transport.AnnouncementConfig {
 
 func buildTCPConfig(cfg *config.Config) transport.TCPConfig {
 	s := cfg.Server
-	functional := s.FunctionalAddress
-	if functional == 0 {
-		functional = defaultFunctionalAddress
-	}
 	return transport.TCPConfig{
 		Port:              s.TCPPort,
-		FunctionalAddress: uint16(functional),
+		FunctionalAddress: uint16(functionalAddress(s)),
 		ClientAddrMin:     uint16(s.ClientLogicalAddressMin),
 		ClientAddrMax:     uint16(s.ClientLogicalAddressMax),
 		ActivationTypes:   s.ActivationTypes,
@@ -165,18 +198,35 @@ func buildTCPConfig(cfg *config.Config) transport.TCPConfig {
 	}
 }
 
-// announcedVIN returns the configured VIN, or the initial value of DID 0xF190.
+// announcedVIN returns the configured VIN, or the initial value of DID 0xF190
+// of the ECU at the entity address, or else of the first ECU that has it.
 func announcedVIN(cfg *config.Config) (string, error) {
 	if cfg.Server.VIN != "" {
 		return cfg.Server.VIN, nil
 	}
-	for _, d := range cfg.ECU.DIDs {
-		if d.ID == vinDID {
-			v, err := d.Bytes()
-			return string(v), err
+	list, err := cfg.ECUList()
+	if err != nil {
+		return "", err
+	}
+	slices.SortStableFunc(list, func(a, b config.ECU) int {
+		return cmp.Compare(boolInt(b.LogicalAddress == cfg.Server.LogicalAddress), boolInt(a.LogicalAddress == cfg.Server.LogicalAddress))
+	})
+	for _, e := range list {
+		for _, d := range e.DIDs {
+			if d.ID == vinDID {
+				v, err := d.Bytes()
+				return string(v), err
+			}
 		}
 	}
 	return "", nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // parseHWAddr parses a 6-byte EID/GID; an empty string gives all zeros.

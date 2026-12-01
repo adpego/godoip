@@ -137,3 +137,90 @@ func TestLoadResolvesMemoryPaths(t *testing.T) {
 		t.Errorf("absolute paths must be kept, got %q", cfg.ECU.Memory.OutputFile)
 	}
 }
+
+func TestECUListSingle(t *testing.T) {
+	cfg, err := Parse([]byte("server:\n  logical_address: 0x0E80\necu:\n  name: engine\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := cfg.ECUList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].Name != "engine" || list[0].LogicalAddress != 0x0E80 {
+		t.Errorf("single ECU defaults to server.logical_address: %+v", list)
+	}
+
+	cfg.ECU.LogicalAddress = 0x0E81
+	if list, _ := cfg.ECUList(); list[0].LogicalAddress != 0x0E81 {
+		t.Errorf("own logical_address must win: %+v", list)
+	}
+}
+
+func TestECUListMultiple(t *testing.T) {
+	cfg, err := Parse([]byte(`
+server:
+  logical_address: 0x1000
+ecus:
+  - name: engine
+    logical_address: 0x0E80
+    services: {tester_present: {}}
+  - name: gearbox
+    logical_address: 0x0E81
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := cfg.ECUList()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Name != "engine" || list[0].LogicalAddress != 0x0E80 ||
+		list[0].Services.TesterPresent == nil || list[1].LogicalAddress != 0x0E81 {
+		t.Errorf("got %+v", list)
+	}
+
+	for name, doc := range map[string]string{
+		"both":      "ecu: {name: a}\necus: [{name: b, logical_address: 1}]",
+		"duplicate": "ecus: [{name: a, logical_address: 1}, {name: b, logical_address: 1}]",
+		"missing":   "ecus: [{name: a}]",
+		"too big":   "ecus: [{name: a, logical_address: 0x10000}]",
+	} {
+		cfg, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := cfg.ECUList(); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+}
+
+func TestLoadResolvesPathsOfEveryECU(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	content := `
+ecus:
+  - logical_address: 1
+    memory: {file: a.s19}
+  - logical_address: 2
+    memory: {file: b.s19}
+    services: {request_file_transfer: {root: files}}
+`
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ECUs[0].Memory.File; got != filepath.Join(dir, "a.s19") {
+		t.Errorf("ecus[0] memory: %q", got)
+	}
+	if got := cfg.ECUs[1].Memory.File; got != filepath.Join(dir, "b.s19") {
+		t.Errorf("ecus[1] memory: %q", got)
+	}
+	if got := cfg.ECUs[1].Services.RequestFileTransfer.Root; got != filepath.Join(dir, "files") {
+		t.Errorf("ecus[1] file transfer root: %q", got)
+	}
+}

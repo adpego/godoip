@@ -1,14 +1,15 @@
 package config
 
-// ECU describes the single ECU simulated behind the DoIP entity.
+// ECU describes an ECU simulated behind the DoIP entity.
 type ECU struct {
-	Name        string    `yaml:"name"`
-	S3TimeoutMs int       `yaml:"s3_timeout_ms"` // non-default session timeout; defaults to 5000
-	Services    Services  `yaml:"services"`
-	DIDs        []DID     `yaml:"dids"`
-	Memory      *Memory   `yaml:"memory"`
-	Routines    []Routine `yaml:"routines"`
-	DTCs        []DTC     `yaml:"dtcs"`
+	Name           string    `yaml:"name"`
+	LogicalAddress int       `yaml:"logical_address"` // physical address; for `ecu` defaults to server.logical_address
+	S3TimeoutMs    int       `yaml:"s3_timeout_ms"`   // non-default session timeout; defaults to 5000
+	Services       Services  `yaml:"services"`
+	DIDs           []DID     `yaml:"dids"`
+	Memory         *Memory   `yaml:"memory"`
+	Routines       []Routine `yaml:"routines"`
+	DTCs           []DTC     `yaml:"dtcs"`
 }
 
 // Access describes the conditions under which an element (service, session,

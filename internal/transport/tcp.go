@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adpego/godoip/internal/doip"
@@ -35,15 +37,19 @@ type TCPConfig struct {
 }
 
 type TCPServer struct {
-	cfg    TCPConfig
-	entity *Entity
-	ecu    *uds.ECU
+	cfg      TCPConfig
+	entity   *Entity
+	ecus     map[uint16]*uds.ECU // logical address -> ECU behind the entity
+	ecuAddrs []uint16            // sorted logical addresses of ecus
 
 	mu             sync.Mutex
 	activeSessions map[uint16]*connState // sourceAddr -> activated connection
 }
 
-func NewTCPServer(cfg TCPConfig, entity *Entity, ecu *uds.ECU) *TCPServer {
+// NewTCPServer creates a TCP server routing diagnostic messages to the ECU
+// whose logical address matches the target address; functional requests go
+// to every ECU.
+func NewTCPServer(cfg TCPConfig, entity *Entity, ecus map[uint16]*uds.ECU) *TCPServer {
 	if cfg.ActivationTypes == nil {
 		cfg.ActivationTypes = []uint8{0x00, 0x01}
 	}
@@ -56,10 +62,12 @@ func NewTCPServer(cfg TCPConfig, entity *Entity, ecu *uds.ECU) *TCPServer {
 	if cfg.AliveCheckTimeout <= 0 {
 		cfg.AliveCheckTimeout = 500 * time.Millisecond
 	}
+	addrs := slices.Sorted(maps.Keys(ecus))
 	return &TCPServer{
 		cfg:            cfg,
 		entity:         entity,
-		ecu:            ecu,
+		ecus:           ecus,
+		ecuAddrs:       addrs,
 		activeSessions: make(map[uint16]*connState),
 	}
 }
@@ -231,11 +239,15 @@ func (s *TCPServer) handleDiagnosticMessage(c *connState, payload []byte) bool {
 		return false
 	}
 
-	// Target must be the ECU itself or the functional address.
+	// Target must be one of the ECUs or the functional address.
 	functional := msg.TargetAddress == s.cfg.FunctionalAddress
-	if msg.TargetAddress != s.entity.cfg.LogicalAddress && !functional {
-		nack(doip.DiagNackUnknownTargetAddress)
-		return true
+	targets := s.ecuAddrs
+	if !functional {
+		if s.ecus[msg.TargetAddress] == nil {
+			nack(doip.DiagNackUnknownTargetAddress)
+			return true
+		}
+		targets = []uint16{msg.TargetAddress}
 	}
 
 	ack := doip.BuildDiagnosticAck(s.version(), msg.TargetAddress, msg.SourceAddress)
@@ -244,10 +256,29 @@ func (s *TCPServer) handleDiagnosticMessage(c *connState, payload []byte) bool {
 		return false
 	}
 
-	// Responses always come from the ECU physical address, even for
-	// functional requests.
-	cl := client{c: c, version: s.version(), ecuAddr: s.entity.cfg.LogicalAddress, tester: msg.SourceAddress}
-	for _, m := range s.ecu.Process(cl, msg.UserData, functional) {
+	// Each ECU answers from its own physical address, also to functional
+	// requests. ECUs work in parallel, like real ECUs behind a gateway.
+	if len(targets) == 1 {
+		return s.process(c, targets[0], msg, functional)
+	}
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	for _, addr := range targets {
+		wg.Go(func() {
+			if !s.process(c, addr, msg, functional) {
+				failed.Store(true)
+			}
+		})
+	}
+	wg.Wait()
+	return !failed.Load()
+}
+
+// process runs a UDS request on the ECU at addr and sends its responses,
+// reporting whether the connection is still usable.
+func (s *TCPServer) process(c *connState, addr uint16, msg doip.DiagnosticMsg, functional bool) bool {
+	cl := client{c: c, version: s.version(), ecuAddr: addr, tester: msg.SourceAddress}
+	for _, m := range s.ecus[addr].Process(cl, msg.UserData, functional) {
 		time.Sleep(m.Delay)
 		if err := cl.Send(m.Data); err != nil {
 			log.Printf("diagnostic response write error: %v", err)

@@ -10,7 +10,7 @@ server:
   client_logical_address_min: 0x07E0
   client_logical_address_max: 0x07EF
 
-  node_type: node               # node | gateway (entity status)
+  node_type: node               # node | gateway (entity status); default gateway with several ecus
   max_tcp_sockets: 15           # concurrent routing activations
   max_data_size: 4096           # largest DoIP payload accepted (generic NACK 0x02 above)
   power_mode: 0x01              # diagnostic power mode: 0x00 not ready, 0x01 ready, 0x02 not supported
@@ -28,6 +28,18 @@ server:
     initial_delay_ms: 0
     address: 255.255.255.255
     # port: 13400               # defaults to udp_port
+
+# One ECU at server.logical_address. To simulate several ECUs behind this
+# DoIP entity (a gateway), replace `ecu:` with an `ecus:` list; every entry is
+# a complete ECU like the one below plus its own logical_address. Requests are
+# routed by target address and functional requests reach every ECU:
+#   ecus:
+#     - name: "Engine ECU"
+#       logical_address: 0x0E80
+#       services: {tester_present: {}}
+#     - name: "Gearbox ECU"
+#       logical_address: 0x0E81
+#       services: {tester_present: {}}
 
 # Every element (service, session, DID...) can have an `access` block:
 #   access:

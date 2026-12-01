@@ -1,7 +1,7 @@
 # godoip
 
-A DoIP (ISO 13400-2) server in Go that simulates a single, fully configurable
-UDS (ISO 14229-1) ECU for automotive diagnostics testing.
+A DoIP (ISO 13400-2) server in Go that simulates one or several fully
+configurable UDS (ISO 14229-1) ECUs for automotive diagnostics testing.
 
 Everything the ECU does is driven by [`config.yaml`](config.yaml): which
 services exist, which sessions and security levels they need, DIDs, DTCs,
@@ -96,6 +96,7 @@ and [`udsoncan`](https://github.com/pylessard/python-udsoncan) (`tests/e2e`).
 | Routing activation (0x0005/0x0006)                           | ✅ | ✅ | ✅ | Client address range, activation types, SA checks, max sockets |
 | Alive check (0x0007/0x0008)                                  | ✅ | ✅ | ✅ | Answers client checks; checks busy sockets on activation and frees dead ones |
 | Diagnostic message + positive/negative ACK (0x8001-0x8003)   | ✅ | ✅ | ✅ | Physical and functional addressing |
+| Several ECUs behind one entity (gateway)                     | ✅ | ✅ | ✅ | `ecus` list; routed by target address, functional requests reach every ECU |
 | Generic header NACK (0x0000)                                 | ✅ | ✅ | ✅ | Pattern, unknown type, too large, invalid length (TCP and UDP) |
 | Initial / general inactivity timers                          | ✅ | ✅ |    | |
 | TLS (DoIP over port 3496)                                    | ❌ |    |    | |
@@ -105,13 +106,31 @@ and [`udsoncan`](https://github.com/pylessard/python-udsoncan) (`tests/e2e`).
 
 See [`config.yaml`](config.yaml) for a complete, commented example.
 
-- `server`: DoIP settings. `logical_address` is both the DoIP entity and the
-  ECU physical address; `functional_address` defaults to `0xE400`.
+- `server`: DoIP settings. `logical_address` is the DoIP entity address (and
+  the ECU physical address with a single `ecu`); `functional_address`
+  defaults to `0xE400`.
   `server.announcement` controls the start-up vehicle announcements
   (`enabled: false` to disable them); node type, power mode, socket limits,
   activation types and inactivity timers are configurable too. Unset values
   take ISO 13400-2 defaults: ports 13400, protocol version 0x02, tester
   addresses 0x0E00–0x0FFF, EID/GID all zeros.
+- `ecu` or `ecus`: a single ECU, or a list of ECUs behind the same DoIP entity
+  (a gateway). Every `ecus` entry is a full ECU (services, DIDs, DTCs,
+  memory...) with its own `logical_address` and state. Diagnostic messages go
+  to the ECU matching the target address (DoIP NACK 0x03 otherwise), each ECU
+  answers from its own address, and functional requests reach every ECU in
+  parallel. With several ECUs `node_type` defaults to `gateway`, and the
+  announced VIN defaults to DID 0xF190 of the ECU at `server.logical_address`
+  (or else the first ECU that has it).
+  ```yaml
+  ecus:
+    - name: "Engine ECU"
+      logical_address: 0x0E80
+      services: {tester_present: {}}
+    - name: "Gearbox ECU"
+      logical_address: 0x0E81
+      services: {tester_present: {}}
+  ```
 - `ecu.services`: a service missing from this map is not supported (NRC 0x11);
   use `{}` to enable it with defaults. Every service accepts an `access` block
   and a `response_pending: {count, interval_ms}` block to simulate a slow ECU

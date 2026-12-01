@@ -13,6 +13,7 @@ import (
 
 	"github.com/adpego/godoip/internal/config"
 	"github.com/adpego/godoip/internal/doip"
+	"github.com/adpego/godoip/internal/uds"
 	"github.com/adpego/godoip/internal/uds/services"
 )
 
@@ -58,7 +59,7 @@ func newTCPServer(t *testing.T, entity *Entity) *TCPServer {
 		ClientAddrMax:     0x0E0F,
 		InitialInactivity: 200 * time.Millisecond,
 		AliveCheckTimeout: 100 * time.Millisecond,
-	}, entity, ecu)
+	}, entity, map[uint16]*uds.ECU{ecuAddr: ecu})
 }
 
 // dial connects a client to the server over loopback TCP, starting the
@@ -504,4 +505,114 @@ func TestAnnouncementsDisabled(t *testing.T) {
 	if got := u.receive(t, 200*time.Millisecond); got != nil {
 		t.Errorf("got % X, want no announcement", got)
 	}
+}
+
+// --- Several ECUs behind the entity ---
+
+const gearboxAddr = 0x0E81
+
+// newGatewayServer serves two ECUs: the engine at the entity address, with
+// only TesterPresent, and a gearbox that also supports session control.
+func newGatewayServer(t *testing.T) *TCPServer {
+	t.Helper()
+	engine, err := services.New(config.ECU{Services: config.Services{TesterPresent: &config.Service{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gearbox, err := services.New(config.ECU{Services: config.Services{
+		TesterPresent: &config.Service{},
+		DiagnosticSessionControl: &config.SessionControlService{Sessions: []config.Session{
+			{ID: 0x01}, {ID: 0x03},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewTCPServer(TCPConfig{
+		FunctionalAddress: funcAddr,
+		ClientAddrMin:     0x0E00,
+		ClientAddrMax:     0x0E0F,
+	}, testEntity(), map[uint16]*uds.ECU{ecuAddr: engine, gearboxAddr: gearbox})
+}
+
+// readDiag reads one diagnostic message and returns its source and UDS data.
+func readDiag(t *testing.T, c net.Conn) (uint16, []byte) {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(time.Second))
+	hdr, err := doip.ReadHeader(c)
+	if err != nil {
+		t.Fatalf("read header: %v", err)
+	}
+	payload := make([]byte, hdr.PayloadLen)
+	if _, err := io.ReadFull(c, payload); err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if hdr.PayloadType != doip.DiagnosticMessage {
+		t.Fatalf("got payload type 0x%04X % X, want a diagnostic message", hdr.PayloadType, payload)
+	}
+	msg, err := doip.ParseDiagnosticMessage(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.TargetAddress != clientAddr {
+		t.Fatalf("response target 0x%04X, want the tester", msg.TargetAddress)
+	}
+	return msg.SourceAddress, msg.UserData
+}
+
+func TestGatewayRoutesByTargetAddress(t *testing.T) {
+	c := dial(t, newGatewayServer(t))
+	activate(t, c, clientAddr)
+
+	// Each ECU answers from its own address.
+	for _, addr := range []uint16{ecuAddr, gearboxAddr} {
+		send(t, c, doip.DiagnosticMessage, diag(clientAddr, addr, 0x3E, 0x00))
+		expect(t, c, doip.BuildDiagnosticAck(version, addr, clientAddr))
+		expect(t, c, doip.BuildDiagnosticMsg(version, addr, clientAddr, []byte{0x7E, 0x00}))
+	}
+
+	// Each ECU has its own services...
+	send(t, c, doip.DiagnosticMessage, diag(clientAddr, ecuAddr, 0x10, 0x03))
+	expect(t, c, doip.BuildDiagnosticAck(version, ecuAddr, clientAddr))
+	expect(t, c, doip.BuildDiagnosticMsg(version, ecuAddr, clientAddr, []byte{0x7F, 0x10, 0x11}))
+
+	send(t, c, doip.DiagnosticMessage, diag(clientAddr, gearboxAddr, 0x10, 0x03))
+	expect(t, c, doip.BuildDiagnosticAck(version, gearboxAddr, clientAddr))
+	if src, data := readDiag(t, c); src != gearboxAddr || !bytes.HasPrefix(data, []byte{0x50, 0x03}) {
+		t.Fatalf("gearbox session control: src 0x%04X % X", src, data)
+	}
+
+	// ...and an unknown address is rejected without closing the socket.
+	send(t, c, doip.DiagnosticMessage, diag(clientAddr, 0x0E82, 0x3E, 0x00))
+	expect(t, c, doip.BuildDiagnosticNack(version, 0x0E82, clientAddr, doip.DiagNackUnknownTargetAddress))
+	send(t, c, doip.AliveCheckReq, nil)
+	expect(t, c, doip.BuildAliveCheckResponse(version, ecuAddr))
+}
+
+func TestGatewayFunctionalReachesEveryECU(t *testing.T) {
+	c := dial(t, newGatewayServer(t))
+	activate(t, c, clientAddr)
+
+	send(t, c, doip.DiagnosticMessage, diag(clientAddr, funcAddr, 0x3E, 0x00))
+	expect(t, c, doip.BuildDiagnosticAck(version, funcAddr, clientAddr))
+	got := map[uint16][]byte{}
+	for range 2 {
+		src, data := readDiag(t, c)
+		got[src] = data
+	}
+	for _, addr := range []uint16{ecuAddr, gearboxAddr} {
+		if !bytes.Equal(got[addr], []byte{0x7E, 0x00}) {
+			t.Errorf("ECU 0x%04X: got % X", addr, got[addr])
+		}
+	}
+
+	// A service only the gearbox supports: the engine stays silent (NRC 0x11
+	// is suppressed on functional requests).
+	send(t, c, doip.DiagnosticMessage, diag(clientAddr, funcAddr, 0x10, 0x03))
+	expect(t, c, doip.BuildDiagnosticAck(version, funcAddr, clientAddr))
+	if src, data := readDiag(t, c); src != gearboxAddr || !bytes.HasPrefix(data, []byte{0x50, 0x03}) {
+		t.Fatalf("functional session control: src 0x%04X % X", src, data)
+	}
+	send(t, c, doip.AliveCheckReq, nil)
+	expect(t, c, doip.BuildAliveCheckResponse(version, ecuAddr))
 }

@@ -1,8 +1,12 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 
 	"gopkg.in/yaml.v3"
 )
@@ -45,7 +49,35 @@ type Announcement struct {
 
 type Config struct {
 	Server ServerConfig `yaml:"server"`
-	ECU    ECU          `yaml:"ecu"`
+	ECU    ECU          `yaml:"ecu"`  // single ECU at server.logical_address
+	ECUs   []ECU        `yaml:"ecus"` // several ECUs behind the DoIP entity (gateway)
+}
+
+// ECUList returns the ECUs behind the DoIP entity, each with its logical
+// address: either the single `ecu` (at server.logical_address unless it sets
+// its own) or every entry of `ecus`, which must have distinct addresses.
+func (c *Config) ECUList() ([]ECU, error) {
+	if len(c.ECUs) == 0 {
+		e := c.ECU
+		if e.LogicalAddress == 0 {
+			e.LogicalAddress = c.Server.LogicalAddress
+		}
+		return []ECU{e}, nil
+	}
+	if !reflect.ValueOf(c.ECU).IsZero() {
+		return nil, errors.New("use either ecu or ecus, not both")
+	}
+	seen := make(map[int]bool, len(c.ECUs))
+	for i, e := range c.ECUs {
+		if e.LogicalAddress <= 0 || e.LogicalAddress > 0xFFFF {
+			return nil, fmt.Errorf("ecus[%d] (%s): logical_address must be in 0x0001-0xFFFF", i, e.Name)
+		}
+		if seen[e.LogicalAddress] {
+			return nil, fmt.Errorf("ecus[%d] (%s): duplicate logical_address 0x%04X", i, e.Name, e.LogicalAddress)
+		}
+		seen[e.LogicalAddress] = true
+	}
+	return slices.Clone(c.ECUs), nil
 }
 
 func Load(path string) (*Config, error) {
@@ -59,20 +91,28 @@ func Load(path string) (*Config, error) {
 	}
 	// File paths in the configuration are relative to the configuration file.
 	dir := filepath.Dir(path)
-	if cfg.ECU.Memory != nil {
-		cfg.ECU.Memory.resolvePaths(dir)
+	cfg.ECU.resolvePaths(dir)
+	for i := range cfg.ECUs {
+		cfg.ECUs[i].resolvePaths(dir)
 	}
-	if ft := cfg.ECU.Services.RequestFileTransfer; ft != nil {
+	return cfg, nil
+}
+
+// resolvePaths makes the file paths of the ECU relative to dir.
+func (e *ECU) resolvePaths(dir string) {
+	if e.Memory != nil {
+		e.Memory.resolvePaths(dir)
+	}
+	if ft := e.Services.RequestFileTransfer; ft != nil {
 		resolve(dir, &ft.Root)
 	}
-	if a := cfg.ECU.Services.Authentication; a != nil {
+	if a := e.Services.Authentication; a != nil {
 		for i := range a.CACertificates {
 			resolve(dir, &a.CACertificates[i])
 		}
 		resolve(dir, &a.ServerCertificate)
 		resolve(dir, &a.ServerKey)
 	}
-	return cfg, nil
 }
 
 // Parse decodes a YAML configuration document.

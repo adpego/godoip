@@ -1,0 +1,38 @@
+# Configuration of test_gateway.py: two ECUs behind one DoIP entity.
+server:
+  tcp_port: 13400
+  udp_port: 13400
+  doip_version: 0x02
+  logical_address: 0x0E80       # gateway address (also the engine ECU)
+  functional_address: 0xE400
+  eid: "00:1A:2B:3C:4D:5E"
+  gid: "00:1A:2B:3C:4D:5F"
+  client_logical_address_min: 0x0E00
+  client_logical_address_max: 0x0E0F
+  announcement:
+    enabled: false
+
+ecus:
+  - name: "Engine ECU"
+    logical_address: 0x0E80
+    services:
+      tester_present: {}
+      read_data_by_identifier: {}
+    dids:
+      - id: 0xF190
+        name: VIN
+        ascii: "WBA12345678901234"
+      - id: 0xF18C
+        name: ECU serial number
+        ascii: "ENGINE"
+
+  - name: "Gearbox ECU"
+    logical_address: 0x0E81
+    services:
+      tester_present: {}
+      diagnostic_session_control: {}
+      read_data_by_identifier: {}
+    dids:
+      - id: 0xF18C
+        name: ECU serial number
+        ascii: "GEARBOX"
